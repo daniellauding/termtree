@@ -564,6 +564,35 @@ def _parse_top_procs(text):
     return procs
 
 
+def _swap_info():
+    """macOS swap usage + cumulative swap I/O. Returns (total, used, ins, outs)
+    or None if unavailable. Active swap I/O is the real "out of memory" signal —
+    on macOS, high memory % alone means almost nothing."""
+    try:
+        out = subprocess.run(['sysctl', '-n', 'vm.swapusage'],
+                             capture_output=True, text=True, check=True, timeout=5).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    m = re.search(r'total\s*=\s*([\d.]+)([BKMGT])\s+used\s*=\s*([\d.]+)([BKMGT])', out)
+    if not m:
+        return None
+    total = _parse_unit(m.group(1) + m.group(2))
+    used = _parse_unit(m.group(3) + m.group(4))
+    swap_ins = swap_outs = 0
+    try:
+        vm = subprocess.run(['vm_stat'], capture_output=True, text=True,
+                            check=True, timeout=5).stdout
+        si = re.search(r'Swapins:\s+(\d+)', vm)
+        so = re.search(r'Swapouts:\s+(\d+)', vm)
+        if si:
+            swap_ins = int(si.group(1))
+        if so:
+            swap_outs = int(so.group(1))
+    except Exception:
+        pass
+    return total, used, swap_ins, swap_outs
+
+
 def _netstat_ib():
     """Per-interface (Ibytes, Obytes) since boot — exact bytes (not rounded)."""
     try:
@@ -758,6 +787,24 @@ def print_system_overview(args):
           f"{dim()}{fmt_size(mem_used)} used / {fmt_size(mem_total)} · "
           f"{fmt_size(sys_info.get('mem_compressed', 0))} compressed · "
           f"{fmt_size(sys_info.get('mem_wired', 0))} wired{reset()}")
+
+    # Swap — the *honest* pressure metric. Memory % can be 95% on macOS while
+    # the system is perfectly fine, as long as swap stays at zero. If you see
+    # swap > 0 with active swapins/outs, *now* you have a problem.
+    swap = _swap_info()
+    if swap is not None:
+        s_total, s_used, swap_ins, swap_outs = swap
+        s_pct = (s_used / s_total) if s_total else 0
+        active = swap_ins > 0 or swap_outs > 0
+        if s_total == 0 and not active:
+            badge = f"{rgb(*heat_rgb(0.10))}● healthy{reset()} (no swap configured)"
+            print(f"  {bold()}Swap{reset()}    {' ' * bw}    {dim()}0 B{reset()}    {badge}")
+        else:
+            badge = (f"{rgb(*heat_rgb(0.90))}● active{reset()}" if active
+                     else f"{rgb(*heat_rgb(0.10))}● idle{reset()}")
+            print(f"  {bold()}Swap{reset()}    {gradient_bar(s_pct, bw)} "
+                  f"{heat(s_pct)}{s_pct * 100:5.1f}%{reset()}   "
+                  f"{dim()}{fmt_size(s_used)} used / {fmt_size(s_total)}{reset()}    {badge}")
 
     if disk:
         d_total, d_used, d_free = disk
