@@ -13,7 +13,7 @@ import sys
 import argparse
 from collections import defaultdict
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
 BLOCKS = ' ▏▎▍▌▋▊▉█'
@@ -143,7 +143,20 @@ class Node:
         self.file_count = 0
 
 
-def scan(root_path, follow_symlinks=False, on_progress=None):
+def _file_bytes(st, apparent):
+    """Bytes the file actually occupies (default: physical via st_blocks).
+    For sparse files (Docker.raw, VM images, time machine bundles) physical can
+    be vastly smaller than logical. `apparent=True` returns logical size like
+    `du --apparent-size` / `ls -l`."""
+    if apparent:
+        return st.st_size
+    blocks = getattr(st, 'st_blocks', None)
+    if blocks is None:  # non-POSIX
+        return st.st_size
+    return blocks * 512
+
+
+def scan(root_path, follow_symlinks=False, on_progress=None, apparent=False):
     ext_stats = defaultdict(lambda: [0, 0])  # ext -> [size, count]
     counter = [0]
 
@@ -154,7 +167,7 @@ def scan(root_path, follow_symlinks=False, on_progress=None):
             except OSError:
                 return None
             n = Node(name, path, False)
-            n.size = st.st_size
+            n.size = _file_bytes(st, apparent)
             n.file_count = 1
             return n
         try:
@@ -189,7 +202,7 @@ def scan(root_path, follow_symlinks=False, on_progress=None):
             except OSError:
                 return None
             n = Node(name, path, False)
-            n.size = st.st_size
+            n.size = _file_bytes(st, apparent)
             n.file_count = 1
             ext = os.path.splitext(name)[1].lower() or '(no ext)'
             ext_stats[ext][0] += n.size
@@ -204,6 +217,18 @@ def scan(root_path, follow_symlinks=False, on_progress=None):
     return _scan(abs_path, name, os.path.islink(abs_path)), ext_stats
 
 
+def disk_context(path):
+    """Return (total, used, free) bytes for the filesystem containing path."""
+    try:
+        fs = os.statvfs(path)
+    except OSError:
+        return None
+    total = fs.f_blocks * fs.f_frsize
+    free = fs.f_bavail * fs.f_frsize
+    used = total - free
+    return total, used, free
+
+
 BANNER = [
     "████████╗███████╗██████╗ ███╗   ███╗████████╗██████╗ ███████╗███████╗",
     "╚══██╔══╝██╔════╝██╔══██╗████╗ ████║╚══██╔══╝██╔══██╗██╔════╝██╔════╝",
@@ -214,7 +239,7 @@ BANNER = [
 ]
 
 
-def print_banner(path, size, count):
+def print_banner(path, size, count, disk_info=None, apparent=False):
     """Rainbow gradient banner + powerline-style breadcrumb."""
     if USE_COLOR:
         width = len(BANNER[0])
@@ -237,15 +262,28 @@ def print_banner(path, size, count):
     else:
         for line in BANNER:
             print(line)
-    # Breadcrumb
     r1, g1, b1 = heat_rgb(0.05)
     r2, g2, b2 = heat_rgb(0.55)
     sep = f"{rgb(180, 180, 200)} ▸ {reset()}"
+    mode = 'apparent' if apparent else 'on-disk'
     crumb = (f"{bold()}{rgb(r1, g1, b1)}termtree{reset()}"
              f"{sep}{rgb(r2, g2, b2)}{path}{reset()}"
              f"{sep}{bold()}{fmt_size(size)}{reset()}"
-             f"{dim()} · {count:,} files{reset()}\n")
+             f"{dim()} · {count:,} files · {mode}{reset()}")
     print(crumb)
+    if disk_info:
+        total, used, free = disk_info
+        pct_of_disk = (size / total) if total else 0
+        disk_pct = (used / total) if total else 0
+        ph = heat(disk_pct)
+        scan_pct_color = heat(min(1.0, pct_of_disk * 2))  # amplify so 50% looks hot
+        print(f"{dim()}  Volume: {reset()}"
+              f"{ph}{fmt_size(used)} used{reset()}"
+              f"{dim()} / {fmt_size(total)} total · {fmt_size(free)} free "
+              f"({disk_pct * 100:.0f}% full){reset()}"
+              f"  {dim()}·{reset()}  "
+              f"{scan_pct_color}this scan = {pct_of_disk * 100:.1f}% of volume{reset()}")
+    print()
 
 
 def print_tree(root, max_depth=2, top_n=10):
@@ -443,6 +481,11 @@ def main():
     p.add_argument('--no-types', action='store_true')
     p.add_argument('--no-color', action='store_true')
     p.add_argument('-L', '--follow-symlinks', action='store_true')
+    p.add_argument('--apparent', action='store_true',
+                   help="report logical file size (st_size) instead of allocated "
+                        "on-disk blocks. Default is `du`-style allocated bytes — "
+                        "important for sparse files like Docker.raw which can show "
+                        "100s of GB logical but actually use a fraction.")
     p.add_argument('-V', '--version', action='version', version=f'%(prog)s {__version__}')
     args = p.parse_args()
 
@@ -455,22 +498,29 @@ def main():
         print(f"error: path not found: {path}", file=sys.stderr)
         return 1
 
-    print(f"Scanning {path}…", file=sys.stderr, end='', flush=True)
+    show_progress = sys.stderr.isatty()
+    if show_progress:
+        print(f"Scanning {path}…", file=sys.stderr, end='', flush=True)
 
     def progress(c):
-        print(f"\rScanning {path}… {c:,} files", file=sys.stderr, end='', flush=True)
+        if show_progress:
+            print(f"\rScanning {path}… {c:,} files", file=sys.stderr, end='', flush=True)
 
-    root, ext_stats = scan(path, follow_symlinks=args.follow_symlinks, on_progress=progress)
-    print(f"\r{' ' * (len(path) + 40)}\r", file=sys.stderr, end='', flush=True)
+    root, ext_stats = scan(path, follow_symlinks=args.follow_symlinks,
+                           on_progress=progress, apparent=args.apparent)
+    if show_progress:
+        print(f"\r{' ' * (len(path) + 40)}\r", file=sys.stderr, end='', flush=True)
 
     if not root:
         print("error: scan failed", file=sys.stderr)
         return 1
 
+    disk_info = disk_context(path)
     if not args.no_banner:
-        print_banner(path, root.size, root.file_count)
+        print_banner(path, root.size, root.file_count, disk_info=disk_info, apparent=args.apparent)
     else:
-        print(f"{bold()}{path}{reset()}  {fmt_size(root.size)} · {root.file_count:,} files\n")
+        mode = 'apparent' if args.apparent else 'on-disk'
+        print(f"{bold()}{path}{reset()}  {fmt_size(root.size)} · {root.file_count:,} files · {mode}\n")
 
     if not args.no_tree:
         print_tree(root, max_depth=args.depth, top_n=args.top)

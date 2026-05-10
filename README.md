@@ -7,8 +7,10 @@ Scan a directory and get:
 - a **tree view** with gradient bars (cold → hot across each bar), percent, size, icons
 - a **file-type breakdown** clustered by extension
 - a **squarified ASCII treemap** of top-level children, color-coded by size
+- **volume context** in the banner — see "scan is X% of a Y-GB disk that's Z% full" at a glance
+- **sparse-aware** sizing — reports allocated bytes (like `du`), not logical size; a 460 GB Docker.raw that actually uses 4 GB shows as 4 GB
 
-No dependencies — stdlib Python only. Single file. ~400 LOC.
+No dependencies — stdlib Python only. Single file.
 
 ```
 ████████╗███████╗██████╗ ███╗   ███╗████████╗██████╗ ███████╗███████╗
@@ -69,6 +71,7 @@ termtree . | less -R              # paginate (colors preserved with -R)
 | `--no-types` | — | skip file-type breakdown |
 | `--no-color` | — | disable ANSI colors |
 | `-L, --follow-symlinks` | off | follow symlinks (off by default to avoid cycles) |
+| `--apparent` | off | report logical size (`st_size`, like `ls -l`) instead of allocated on-disk blocks. Default is `du`-style allocated bytes — sparse files like Docker.raw will look ~100× bigger if you flip this on |
 | `-V, --version` | — | print version |
 
 ## What it shows
