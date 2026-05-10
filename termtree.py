@@ -10,10 +10,13 @@ License:  MIT
 from __future__ import annotations
 import os
 import sys
+import re
 import argparse
+import subprocess
+import time
 from collections import defaultdict
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']
 BLOCKS = ' ▏▎▍▌▋▊▉█'
@@ -464,11 +467,372 @@ def render_treemap(node, width=78, height=20):
         print(''.join(out))
 
 
+# ─────────────────────────────────────────────────────────────────────
+# System overview mode (--sys): CPU, memory, disk, network in one snapshot
+# ─────────────────────────────────────────────────────────────────────
+
+
+def fmt_rate(bps):
+    if bps >= 1e9:
+        return f"{bps / 1e9:.2f} GB/s"
+    if bps >= 1e6:
+        return f"{bps / 1e6:.2f} MB/s"
+    if bps >= 1e3:
+        return f"{bps / 1e3:.1f} KB/s"
+    return f"{int(bps)} B/s"
+
+
+def _parse_unit(s):
+    """'16G', '2389M', '4523K' → bytes."""
+    if not s:
+        return 0
+    s = s.strip().rstrip('+-')
+    if not s:
+        return 0
+    mult = {'B': 1, 'K': 1024, 'M': 1024 ** 2, 'G': 1024 ** 3, 'T': 1024 ** 4}
+    u = s[-1].upper()
+    if u in mult:
+        try:
+            return int(float(s[:-1]) * mult[u])
+        except ValueError:
+            return 0
+    try:
+        return int(s)
+    except ValueError:
+        return 0
+
+
+def _parse_top_header(text):
+    info = {}
+    for line in text.splitlines():
+        if line.startswith('Load Avg:'):
+            m = re.match(r'Load Avg:\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)', line)
+            if m:
+                info['load'] = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+        elif line.startswith('CPU usage:'):
+            m = re.match(r'CPU usage:\s*([\d.]+)% user,\s*([\d.]+)% sys,\s*([\d.]+)% idle', line)
+            if m:
+                info['cpu_user'] = float(m.group(1))
+                info['cpu_sys'] = float(m.group(2))
+                info['cpu_busy'] = 100.0 - float(m.group(3))
+        elif line.startswith('PhysMem:'):
+            m = re.search(
+                r'PhysMem:\s*(\S+) used \((\S+) wired,?\s*(\S+)?\s*compressor\)?,\s*(\S+) unused',
+                line)
+            if m:
+                info['mem_used'] = _parse_unit(m.group(1))
+                info['mem_wired'] = _parse_unit(m.group(2))
+                info['mem_compressed'] = _parse_unit(m.group(3) or '0')
+                info['mem_unused'] = _parse_unit(m.group(4))
+        elif line.startswith('Networks:'):
+            m = re.search(r'packets:\s*\d+/(\S+) in,\s*\d+/(\S+) out', line)
+            if m:
+                info['net_in_total'] = _parse_unit(m.group(1))
+                info['net_out_total'] = _parse_unit(m.group(2))
+        elif line.startswith('Disks:'):
+            m = re.search(r'\d+/(\S+) read,\s*\d+/(\S+) written', line)
+            if m:
+                info['disk_read_total'] = _parse_unit(m.group(1))
+                info['disk_write_total'] = _parse_unit(m.group(2))
+    return info
+
+
+def _parse_top_procs(text):
+    procs = []
+    in_proc = False
+    for line in text.splitlines():
+        if line.startswith('PID') and 'COMMAND' in line:
+            in_proc = True
+            continue
+        if not in_proc or not line.strip():
+            continue
+        if line.startswith('Processes:'):
+            break  # next snapshot
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        try:
+            procs.append({
+                'pid': int(parts[0]),
+                'cpu': float(parts[1]),
+                'mem': _parse_unit(parts[2]),
+                'user': parts[3],
+                'cmd': parts[4].strip(),
+            })
+        except (ValueError, IndexError):
+            continue
+    return procs
+
+
+def _netstat_ib():
+    """Per-interface (Ibytes, Obytes) since boot — exact bytes (not rounded)."""
+    try:
+        out = subprocess.run(['netstat', '-ibn'],
+                             capture_output=True, text=True, check=True, timeout=5).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+        return {}
+    result = {}
+    lines = out.splitlines()
+    if not lines:
+        return result
+    header = lines[0].split()
+    try:
+        ib_idx = header.index('Ibytes')
+        ob_idx = header.index('Obytes')
+    except ValueError:
+        return result
+    seen = set()
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) <= max(ib_idx, ob_idx):
+            continue
+        iface = parts[0]
+        if iface in seen:
+            continue
+        seen.add(iface)
+        try:
+            result[iface] = (int(parts[ib_idx]), int(parts[ob_idx]))
+        except ValueError:
+            continue
+    return result
+
+
+def collect_system(sample_sec=2.0):
+    """Run `top -l 2` and compute deltas. Use netstat -ib for exact network
+    bytes (top rounds to MB so small traffic shows 0). Enrich procs via ps."""
+    sample_sec = max(1.0, float(sample_sec))
+    # Take netstat snapshot *before* top runs; second one after.
+    net1 = _netstat_ib()
+    t1 = time.monotonic()
+    try:
+        out = subprocess.run(
+            ['top', '-l', '2', '-s', str(int(sample_sec)),
+             '-n', '60', '-stats', 'pid,cpu,mem,user,command'],
+            capture_output=True, text=True, check=True, timeout=int(sample_sec) + 15
+        ).stdout
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    net2 = _netstat_ib()
+    elapsed = max(0.5, time.monotonic() - t1)
+
+    splits = re.split(r'(?m)^Processes:', out)
+    snapshots = ['Processes:' + s for s in splits if s.strip()]
+    if len(snapshots) < 2:
+        return None
+    sys1 = _parse_top_header(snapshots[0])
+    sys2 = _parse_top_header(snapshots[-1])
+    procs2 = _parse_top_procs(snapshots[-1])
+
+    # Network: prefer exact netstat deltas
+    iface_rates = {}
+    net_in_rate = 0.0
+    net_out_rate = 0.0
+    for iface, (i1, o1) in net1.items():
+        if iface not in net2:
+            continue
+        i2, o2 = net2[iface]
+        di = max(0, i2 - i1) / elapsed
+        do = max(0, o2 - o1) / elapsed
+        if di + do > 0 or iface in ('en0', 'en1'):
+            iface_rates[iface] = (di, do)
+        # Exclude loopback from the system total
+        if iface.startswith('lo'):
+            continue
+        net_in_rate += di
+        net_out_rate += do
+    sys2['net_in_rate'] = net_in_rate
+    sys2['net_out_rate'] = net_out_rate
+    sys2['iface_rates'] = iface_rates
+
+    # Disk I/O: top is rounded, but no easy stdlib alternative — keep as approximation
+    sys2['disk_read_rate'] = max(0, sys2.get('disk_read_total', 0) - sys1.get('disk_read_total', 0)) / elapsed
+    sys2['disk_write_rate'] = max(0, sys2.get('disk_write_total', 0) - sys1.get('disk_write_total', 0)) / elapsed
+
+    # Enrich processes with full command lines and derived app names
+    try:
+        ps_out = subprocess.run(['ps', '-axwwwo', 'pid,command'],
+                                capture_output=True, text=True, check=True, timeout=10).stdout
+        full = {}
+        for ln in ps_out.strip().split('\n')[1:]:
+            ps_parts = ln.split(None, 1)
+            if len(ps_parts) == 2:
+                try:
+                    full[int(ps_parts[0])] = ps_parts[1]
+                except ValueError:
+                    continue
+        for p in procs2:
+            fcmd = full.get(p['pid'], p['cmd'])
+            p['full'] = fcmd
+            m = re.search(r'/([^/]+)\.app/', fcmd)
+            if m:
+                p['app'] = m.group(1)
+            else:
+                first = fcmd.split()[0] if fcmd else ''
+                p['app'] = os.path.basename(first) or p['cmd'] or 'unknown'
+    except Exception:
+        for p in procs2:
+            p['full'] = p['cmd']
+            p['app'] = p['cmd']
+
+    return {'sys': sys2, 'procs': procs2}
+
+
+def _print_banner_lines():
+    if USE_COLOR:
+        w = len(BANNER[0])
+        for line in BANNER:
+            out = []
+            last = ''
+            for i, ch in enumerate(line):
+                if ch == ' ':
+                    out.append(' ')
+                    continue
+                r, g, b = heat_rgb(i / max(1, w - 1))
+                color = rgb(r, g, b)
+                if color != last:
+                    out.append(color)
+                    last = color
+                out.append(ch)
+            out.append(RESET)
+            print(''.join(out))
+    else:
+        for line in BANNER:
+            print(line)
+
+
+def print_system_overview(args):
+    if sys.stderr.isatty():
+        print(f"{dim()}Sampling system for {args.sample:.0f}s…{reset()}",
+              file=sys.stderr, end='', flush=True)
+    snap = collect_system(args.sample)
+    if sys.stderr.isatty():
+        print(f"\r{' ' * 40}\r", file=sys.stderr, end='', flush=True)
+    if not snap:
+        print("error: failed to collect system snapshot (top failed?)", file=sys.stderr)
+        return 1
+
+    sys_info = snap['sys']
+    procs = snap['procs']
+
+    if not args.no_banner:
+        _print_banner_lines()
+        r1, g1, b1 = heat_rgb(0.05)
+        r2, g2, b2 = heat_rgb(0.55)
+        sep = f"{rgb(180, 180, 200)} ▸ {reset()}"
+        print(f"{bold()}{rgb(r1, g1, b1)}termtree{reset()}{sep}"
+              f"{rgb(r2, g2, b2)}system overview{reset()}{sep}"
+              f"{dim()}sampled {args.sample:.0f}s{reset()}")
+        print()
+
+    ncpu = os.cpu_count() or 1
+    cpu_busy = sys_info.get('cpu_busy', 0)
+    load = sys_info.get('load', (0, 0, 0))
+
+    mem_used = sys_info.get('mem_used', 0)
+    mem_unused = sys_info.get('mem_unused', 0)
+    # Prefer sysctl hw.memsize as authoritative — top's "G/M" rounding can lose
+    # several hundred MB; using sysctl keeps the percentage honest.
+    try:
+        mem_total = int(subprocess.run(['sysctl', '-n', 'hw.memsize'],
+                                       capture_output=True, text=True,
+                                       check=True, timeout=2).stdout.strip())
+    except Exception:
+        mem_total = mem_used + mem_unused or max(mem_used, 1)
+    mem_pct = mem_used / mem_total if mem_total else 0
+
+    disk = disk_context('/System/Volumes/Data') or disk_context('/')
+
+    net_in = sys_info.get('net_in_rate', 0)
+    net_out = sys_info.get('net_out_rate', 0)
+    disk_r = sys_info.get('disk_read_rate', 0)
+    disk_w = sys_info.get('disk_write_rate', 0)
+
+    bw = 22
+
+    print(f"  {bold()}CPU{reset()}     {gradient_bar(cpu_busy / 100, bw)} "
+          f"{heat(cpu_busy / 100)}{cpu_busy:5.1f}%{reset()}   "
+          f"{dim()}{ncpu} cores · load {load[0]:.2f} {load[1]:.2f} {load[2]:.2f}{reset()}")
+
+    print(f"  {bold()}Memory{reset()}  {gradient_bar(mem_pct, bw)} "
+          f"{heat(mem_pct)}{mem_pct * 100:5.1f}%{reset()}   "
+          f"{dim()}{fmt_size(mem_used)} used / {fmt_size(mem_total)} · "
+          f"{fmt_size(sys_info.get('mem_compressed', 0))} compressed · "
+          f"{fmt_size(sys_info.get('mem_wired', 0))} wired{reset()}")
+
+    if disk:
+        d_total, d_used, d_free = disk
+        d_pct = d_used / d_total if d_total else 0
+        print(f"  {bold()}Disk{reset()}    {gradient_bar(d_pct, bw)} "
+              f"{heat(d_pct)}{d_pct * 100:5.1f}%{reset()}   "
+              f"{dim()}{fmt_size(d_used)} used / {fmt_size(d_total)} · "
+              f"{fmt_size(d_free)} free{reset()}")
+
+    # Network: scale 10 MB/s = "full"
+    NET_REF = 10 * 1024 * 1024
+    in_p = min(1.0, net_in / NET_REF)
+    out_p = min(1.0, net_out / NET_REF)
+    print(f"  {bold()}Net{reset()}     "
+          f"↓ {gradient_bar(in_p, 10)} {heat(in_p)}{fmt_rate(net_in):>10}{reset()}   "
+          f"↑ {gradient_bar(out_p, 10)} {heat(out_p)}{fmt_rate(net_out):>10}{reset()}")
+
+    # Disk I/O: scale 100 MB/s = "full"
+    IO_REF = 100 * 1024 * 1024
+    r_p = min(1.0, disk_r / IO_REF)
+    w_p = min(1.0, disk_w / IO_REF)
+    print(f"  {bold()}I/O{reset()}     "
+          f"R {gradient_bar(r_p, 10)} {heat(r_p)}{fmt_rate(disk_r):>10}{reset()}   "
+          f"W {gradient_bar(w_p, 10)} {heat(w_p)}{fmt_rate(disk_w):>10}{reset()}")
+    print()
+
+    # Aggregate per app
+    app = defaultdict(lambda: {'cpu': 0.0, 'mem': 0, 'count': 0})
+    for p in procs:
+        a = p.get('app', 'unknown')
+        app[a]['cpu'] += p['cpu']
+        app[a]['mem'] += p['mem']
+        app[a]['count'] += 1
+
+    top_cpu = sorted(app.items(), key=lambda kv: -kv[1]['cpu'])[:args.top]
+    top_mem = sorted(app.items(), key=lambda kv: -kv[1]['mem'])[:args.top]
+    # CPU bar reference: 100% = one core saturated (top's per-process convention).
+    # A process using two full cores reads as 200% and the bar caps at full.
+    cpu_ref = 100.0
+
+    print(f"  {bold()}Top CPU{reset()}{' ' * 31}{bold()}Top Memory{reset()}")
+    print(f"  {dim()}{'─' * 36}   {'─' * 36}{reset()}")
+    n_rows = max(len(top_cpu), len(top_mem))
+    for i in range(n_rows):
+        left_cells = ' ' * 36
+        right_cells = ''
+        if i < len(top_cpu) and top_cpu[i][1]['cpu'] > 0:
+            name, ai = top_cpu[i]
+            pct = min(1.0, ai['cpu'] / cpu_ref)
+            label = name[:16]
+            left_cells = (f"{gradient_bar(pct, 10)} "
+                          f"{heat(pct)}{ai['cpu']:6.1f}%{reset()} "
+                          f"{label:<16}")
+        if i < len(top_mem) and top_mem[i][1]['mem'] > 0:
+            name, ai = top_mem[i]
+            pct = ai['mem'] / mem_total if mem_total else 0
+            label = name[:16]
+            right_cells = (f"{gradient_bar(min(1.0, pct), 10)} "
+                           f"{heat(min(1.0, pct))}{fmt_size(ai['mem']):>9}{reset()} "
+                           f"{label:<16}")
+        print(f"  {left_cells}   {right_cells}")
+
+    return 0
+
+
+# ─────────────────────────────────────────────────────────────────────
+# main / argparse
+# ─────────────────────────────────────────────────────────────────────
+
 def main():
     global USE_COLOR, USE_TRUECOLOR
     p = argparse.ArgumentParser(
         prog='termtree',
-        description="ASCII disk usage visualizer with truecolor heat gradient.",
+        description="ASCII disk usage visualizer with truecolor heat gradient. "
+                    "Use --sys for a system overview (CPU/memory/disk/network).",
     )
     p.add_argument('path', nargs='?', default='.', help="directory (default: .)")
     p.add_argument('-d', '--depth', type=int, default=2, help="tree depth (default: 2)")
@@ -486,12 +850,33 @@ def main():
                         "on-disk blocks. Default is `du`-style allocated bytes — "
                         "important for sparse files like Docker.raw which can show "
                         "100s of GB logical but actually use a fraction.")
+    p.add_argument('-S', '--sys', action='store_true',
+                   help="system overview mode: CPU, memory, disk, network on one "
+                        "screen. Skips disk scan; samples top + ps for ~1s.")
+    p.add_argument('--sample', type=float, default=2.0,
+                   help="sample window in seconds for --sys rate metrics (default: 2.0)")
+    p.add_argument('--watch', type=float, metavar='SECS',
+                   help="re-run periodically, clearing screen between (Ctrl+C to exit)")
     p.add_argument('-V', '--version', action='version', version=f'%(prog)s {__version__}')
     args = p.parse_args()
 
     if args.no_color or not sys.stdout.isatty():
         USE_COLOR = False
     USE_TRUECOLOR = USE_COLOR and supports_truecolor()
+
+    # System overview mode: bypass disk scanning entirely
+    if args.sys:
+        if args.watch:
+            try:
+                while True:
+                    print('\033[2J\033[H', end='')  # clear screen + home
+                    print_system_overview(args)
+                    print(f"\n{dim()}Refreshing every {args.watch:.0f}s · Ctrl+C to exit{reset()}")
+                    time.sleep(args.watch)
+            except KeyboardInterrupt:
+                print()
+                return 0
+        return print_system_overview(args)
 
     path = os.path.expanduser(args.path)
     if not os.path.exists(path):

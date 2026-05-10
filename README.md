@@ -10,7 +10,9 @@ Scan a directory and get:
 - **volume context** in the banner — see "scan is X% of a Y-GB disk that's Z% full" at a glance
 - **sparse-aware** sizing — reports allocated bytes (like `du`), not logical size; a 460 GB Docker.raw that actually uses 4 GB shows as 4 GB
 
-No dependencies — stdlib Python only. Single file.
+Or run `termtree --sys` for a **system overview**: CPU, memory, disk, network bars with full context, plus top processes grouped by app — same visual language, no separate tool.
+
+No dependencies — stdlib Python only. Single file. macOS for `--sys` (uses `top`, `netstat`, `vm_stat`); disk mode works anywhere POSIX.
 
 ```
 ████████╗███████╗██████╗ ███╗   ███╗████████╗██████╗ ███████╗███████╗
@@ -54,7 +56,32 @@ termtree ~/Downloads -d 3 -n 15   # deeper, more children per level
 termtree /Applications -d 1       # what apps weigh (treats .app bundles as opaque)
 termtree ~ -d 1 --no-treemap      # quick home overview
 termtree . | less -R              # paginate (colors preserved with -R)
+termtree --sys                    # system overview: CPU + memory + disk + network
+termtree --sys --watch 5          # live overview, refreshing every 5 seconds
 ```
+
+### System overview (`--sys`)
+
+```
+termtree ▸ system overview ▸ sampled 2s
+
+  CPU     ██████▎                 28.4%   8 cores · load 4.60 5.97 7.25
+  Memory  █████████████████████▎  96.9%   31.0 GB used / 32.0 GB · 14.0 GB compressed
+  Disk    ████████████████▌       75.4%   347.2 GB used / 460.4 GB · 113.2 GB free
+  Net     ↓              2.6 KB/s   ↑              4.2 KB/s
+  I/O     R                 0 B/s   W                 0 B/s
+
+  Top CPU                                Top Memory
+  ──────────────────────────────────     ──────────────────────────────────
+  ████         40.8% Google Chrome       ▊             2.8 GB Google Chrome
+  ██▋          26.9% Warp                ▋             2.2 GB Notion
+  ██▍          24.5% WindowServer        ▌             1.9 GB com.apple.Virtu
+  ...                                    ...
+```
+
+CPU bars use **100% = one core saturated** (top's per-process convention), so a process showing 200% means it's using two full cores. The system CPU bar at the top uses 0–100% wall.
+
+Memory uses `sysctl hw.memsize` as authoritative total. Network uses exact byte deltas from `netstat -ib` (not top's MB-rounded counter, which loses small traffic). Top processes are aggregated by `.app` bundle name so all Chrome helpers roll up under "Google Chrome".
 
 ### Flags
 
@@ -72,6 +99,9 @@ termtree . | less -R              # paginate (colors preserved with -R)
 | `--no-color` | — | disable ANSI colors |
 | `-L, --follow-symlinks` | off | follow symlinks (off by default to avoid cycles) |
 | `--apparent` | off | report logical size (`st_size`, like `ls -l`) instead of allocated on-disk blocks. Default is `du`-style allocated bytes — sparse files like Docker.raw will look ~100× bigger if you flip this on |
+| `-S, --sys` | off | system overview mode: CPU + memory + disk + network on one screen. Skips disk scan |
+| `--sample N` | `2.0` | sample window in seconds for `--sys` rate metrics |
+| `--watch N` | — | refresh every N seconds (clears screen between). Works for both modes |
 | `-V, --version` | — | print version |
 
 ## What it shows
